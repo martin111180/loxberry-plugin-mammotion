@@ -3,4 +3,4 @@
 pymammotion==0.10.9
 paho-mqtt==2.1.0
 # von pymammotion benötigt, aber dort nicht als Abhängigkeit deklariert
-packaging==26.3
+packaging==26.4
