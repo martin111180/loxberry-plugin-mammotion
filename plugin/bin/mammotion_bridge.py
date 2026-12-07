@@ -56,6 +56,7 @@ from pymammotion.utility.device_type import DeviceType
 
 PLUGIN = "mammotion"
 LBHOMEDIR = os.environ.get("LBHOMEDIR", "REPLACELBHOMEDIR")  # Platzhalter, ersetzt der LoxBerry bei der Installation
+LOG_SUMMARY_SECONDS = 3600  # stündliche Statuszeile im Log (legt eine gelöschte Logdatei wieder an)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "enabled": True,
@@ -443,6 +444,7 @@ class Bridge:
         self.stop_event = asyncio.Event()
         self.last_refresh = 0.0
         self.last_republish = time.time()
+        self.next_summary = time.time() + LOG_SUMMARY_SECONDS
 
     # --- Lebenszyklus ---------------------------------------------------------
 
@@ -514,11 +516,31 @@ class Bridge:
             if now - self.last_republish >= int(self.cfg.get("republish_seconds") or 300):
                 self.last_republish = now
                 self.mqtt.republish_all()
+            self.log_summary(now)
             self.write_status()
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=30)
             except TimeoutError:
                 pass
+
+    def log_summary(self, now: float) -> None:
+        """Stündliche Statuszeile – zeigt, dass die Bridge läuft, auch wenn sonst nichts passiert."""
+        if now < self.next_summary:
+            return
+        self.next_summary = now + LOG_SUMMARY_SECONDS
+        if self.paused:
+            log.info("Status: Winterpause aktiv, keine Cloud-Abfrage")
+            return
+        parts = []
+        for state in self.mowers.values():
+            v = state.last_values
+            if state.waiting_since is not None:
+                parts.append(f"{state.name}: warte auf Statusmeldung seit {int((now - state.waiting_since) // 60)} min")
+            elif v:
+                parts.append(f"{state.name}: {MODE_TEXT_DE.get(v.get('mode'), v.get('mode'))}, Akku {v.get('battery')} %, "
+                             f"Problem: {v.get('problem_text') if v.get('problem') else 'nein'}")
+        log.info("Status: Cloud %s; %s", "verbunden" if self.connected else "nicht verbunden",
+                 "; ".join(parts) if parts else "keine Mäher")
 
     def known_devices(self) -> dict[str, dict]:
         """Mäher und ihre letzten Werte aus der Statusdatei des vorigen Laufs (ohne Cloud bekannt)."""
@@ -624,6 +646,7 @@ class Bridge:
             if now - self.last_republish >= int(self.cfg.get("republish_seconds") or 300):
                 self.last_republish = now
                 self.mqtt.republish_all()
+            self.log_summary(now)
             self.write_status()
             try:
                 await asyncio.wait_for(self.relogin_requested.wait(), timeout=30)
@@ -885,9 +908,37 @@ class Bridge:
 # ----------------------------------------------------------------------------
 
 
+class ReopeningRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler, der die Logdatei neu anlegt, wenn sie von außen gelöscht oder ersetzt wurde.
+
+    Der LoxBerry räumt den Log-Ordner selbst auf. Ohne diese Prüfung schreibt die Bridge danach in die
+    gelöschte Datei weiter und im Log Manager steht „Die Log-Datei existiert nicht“.
+    """
+
+    def _file_replaced(self) -> bool:
+        if self.stream is None:
+            return False
+        try:
+            on_disk = os.stat(self.baseFilename)
+        except FileNotFoundError:
+            return True
+        opened = os.fstat(self.stream.fileno())
+        return (on_disk.st_dev, on_disk.st_ino) != (opened.st_dev, opened.st_ino)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if self._file_replaced():
+                self.stream.close()
+                self.stream = None  # FileHandler öffnet beim nächsten Schreiben neu
+                os.makedirs(os.path.dirname(self.baseFilename), exist_ok=True)
+        except OSError:
+            pass
+        super().emit(record)
+
+
 def setup_logging(logfile: str, level: str) -> None:
     os.makedirs(os.path.dirname(logfile), exist_ok=True)
-    handler = RotatingFileHandler(logfile, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    handler = ReopeningRotatingFileHandler(logfile, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
     root = logging.getLogger()
     root.handlers[:] = [handler]
